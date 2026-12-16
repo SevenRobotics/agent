@@ -1,7 +1,9 @@
 package inbound
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"go_agent/config"
 	"go_agent/publishers/rmq"
@@ -28,6 +30,7 @@ const (
 	consumerRetryDelay   = 5 * time.Second
 	rosStatePollInterval = 1 * time.Second
 	receiverClientPrefix = "inbound-"
+	deliveryLogInterval  = 5 * time.Second
 )
 
 type rosPublisher interface {
@@ -42,6 +45,10 @@ type Receiver struct {
 
 	rosSubscriberReady func(context.Context) (bool, error)
 	rosPollInterval    time.Duration
+
+	lastPublishErrorLog time.Time
+	lastAckErrorLog     time.Time
+	lastRejectErrorLog  time.Time
 }
 
 func NewReceiver(rmqConfig config.RMQConfig, rosConfig config.RosNodeConfig, receiverConfig config.RMQInboundReceiverConfig) (*Receiver, error) {
@@ -98,6 +105,8 @@ func StartEnabled(ctx context.Context, rmqConfig config.RMQConfig, rosConfig con
 			return err
 		}
 
+		log.Printf("Inbound receiver %s enabled queue=%q ros_topic=%q",
+			receiver.config.Name, receiver.config.Queue, receiver.config.RosTopic)
 		wg.Add(1)
 		go receiver.Run(ctx, wg)
 		started++
@@ -150,17 +159,6 @@ func (r *Receiver) consume(ctx context.Context) error {
 		return fmt.Errorf("create RabbitMQ client: %w", err)
 	}
 
-	log.Printf(
-		"Starting inbound receiver %s: exchange=%q queue=%q consumer=%q message_type=%q ros_topic=%q auto_ack=%t",
-		r.config.Name,
-		r.config.Exchange,
-		r.config.Queue,
-		r.config.Consumer,
-		r.config.MessageType,
-		r.config.RosTopic,
-		r.config.AutoAck,
-	)
-
 	consumeCtx, cancelConsume := context.WithCancel(ctx)
 	defer cancelConsume()
 
@@ -168,6 +166,9 @@ func (r *Receiver) consume(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume queue %s: %w", r.config.Queue, err)
 	}
+
+	log.Printf("Inbound receiver %s ready queue=%q consumer=%q message_type=%q ros_topic=%q auto_ack=%t",
+		r.config.Name, r.config.Queue, r.config.Consumer, r.config.MessageType, r.config.RosTopic, r.config.AutoAck)
 
 	rosMonitor := r.monitorROSSubscriber(consumeCtx)
 
@@ -191,31 +192,53 @@ func (r *Receiver) consume(ctx context.Context) error {
 
 func (r *Receiver) handleDelivery(delivery amqp.Delivery, rosPub rosPublisher) {
 	if err := rosPub.publish(delivery.Body); err != nil {
-		log.Printf(
-			"Inbound receiver %s failed to publish %s from queue=%q delivery_tag=%d: %v",
-			r.config.Name,
-			r.config.MessageType,
-			r.config.Queue,
-			delivery.DeliveryTag,
-			err,
-		)
+		r.logDeliveryError("publish", delivery, err, &r.lastPublishErrorLog)
 		r.rejectMalformed(delivery)
 		return
 	}
 
-	log.Printf("Inbound receiver %s successfully published message to topic %q", r.config.Name, r.config.RosTopic)
+	if r.config.MessageType == stringMessageType {
+		log.Printf("Inbound receiver %s published task task_name=%q queue=%q ros_topic=%q delivery_tag=%d",
+			r.config.Name, masterTaskName(delivery.Body), r.config.Queue, r.config.RosTopic, delivery.DeliveryTag)
+	}
 
 	if !r.config.AutoAck {
 		if err := delivery.Ack(false); err != nil {
-			log.Printf(
-				"Inbound receiver %s failed to ack queue=%q delivery_tag=%d: %v",
-				r.config.Name,
-				r.config.Queue,
-				delivery.DeliveryTag,
-				err,
-			)
+			r.logDeliveryError("ack", delivery, err, &r.lastAckErrorLog)
 		}
 	}
+}
+
+func masterTaskName(body []byte) string {
+	if bytes.HasPrefix(bytes.TrimSpace(body), []byte{'"'}) {
+		var wrapped string
+		if err := json.Unmarshal(body, &wrapped); err != nil {
+			return "unavailable"
+		}
+		body = []byte(wrapped)
+	}
+
+	var task struct {
+		Name string `json:"masterTaskName"`
+	}
+	if err := json.Unmarshal(body, &task); err == nil {
+		if name := strings.TrimSpace(task.Name); name != "" {
+			return name
+		}
+	}
+	return "unavailable"
+}
+
+func (r *Receiver) logDeliveryError(operation string, delivery amqp.Delivery, err error, lastLog *time.Time) {
+	if r.config.MessageType == twistMessageType {
+		now := time.Now()
+		if now.Sub(*lastLog) < deliveryLogInterval {
+			return
+		}
+		*lastLog = now
+	}
+	log.Printf("Inbound receiver %s failed to %s queue=%q ros_topic=%q delivery_tag=%d: %v",
+		r.config.Name, operation, r.config.Queue, r.config.RosTopic, delivery.DeliveryTag, err)
 }
 
 func (r *Receiver) waitForROSSubscriber(ctx context.Context) error {
@@ -540,12 +563,6 @@ func (r *Receiver) rejectMalformed(delivery amqp.Delivery) {
 	}
 
 	if err := delivery.Nack(false, false); err != nil {
-		log.Printf(
-			"Inbound receiver %s failed to reject malformed queue=%q delivery_tag=%d: %v",
-			r.config.Name,
-			r.config.Queue,
-			delivery.DeliveryTag,
-			err,
-		)
+		r.logDeliveryError("reject malformed delivery", delivery, err, &r.lastRejectErrorLog)
 	}
 }

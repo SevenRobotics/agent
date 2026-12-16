@@ -2,10 +2,12 @@ package rmq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go_agent/config"
 	"log"
 	"net"
+	"net/url"
 	"sync"
 	"time"
 
@@ -79,6 +81,10 @@ func (r *rabbitMQ) dial() error {
 	)
 
 	if err != nil {
+		var uriErr *url.Error
+		if errors.As(err, &uriErr) {
+			return fmt.Errorf("invalid RabbitMQ connection URI")
+		}
 		return err
 	}
 
@@ -231,7 +237,7 @@ func createRabbitMQ(conf config.RMQConfig) (*rabbitMQ, error) {
 	_, err := r.Connect()
 
 	if err != nil {
-		return nil, fmt.Errorf("Failed to connect with %v: %v", r.conf, err)
+		return nil, fmt.Errorf("failed to connect to RabbitMQ: %w", err)
 	}
 
 	return r, nil

@@ -124,6 +124,8 @@ func main() {
 		log.Fatalf("Error decoding Node Config from %s: %v", config_path, err)
 	}
 
+	log.Printf("Starting telemetry agent agent_id=%q ros_master=%q", node_config.AgentID, node_config.Address)
+
 	if err := inbound.StartEnabled(ctx, rmq_config, node_config, inboundConfig, &wg); err != nil {
 		cancel()
 		wg.Wait()

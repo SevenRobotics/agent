@@ -9,13 +9,11 @@ import (
 	"go_agent/publishers/rmq"
 	"go_agent/utils"
 	"log"
-	"time"
-
-	// "log"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bluenviron/goroslib/v2/pkg/apimaster"
 )
@@ -147,7 +145,7 @@ func (c *conductor) Start(genState *utils.GeneratorState, userTopics []string) e
 		c.resetTopicState()
 
 		if err := c.rebuildConfiguredPipelines(); err != nil {
-			log.Printf("Error rebuilding configured pipelines: %v", err)
+			log.Printf("Error rebuilding configured pipelines, retrying in %s: %v", dependencyRetryInterval, err)
 			c.shutdownAllPipelines()
 			time.Sleep(dependencyRetryInterval)
 			continue
@@ -162,38 +160,44 @@ func (c *conductor) Start(genState *utils.GeneratorState, userTopics []string) e
 	}
 }
 
-func (c *conductor) isRosMasterAvailable() bool {
+func (c *conductor) checkROSMaster() error {
 	_, err := c.client.GetPublishedTopics("")
-	return err == nil
+	if err != nil {
+		return fmt.Errorf("ROS master %q unavailable: %w", c.nodeConfig.Address, err)
+	}
+	return nil
 }
 
-func (c *conductor) isRabbitMQAvailable() bool {
+func (c *conductor) checkRabbitMQ() error {
 	conn, err := rmq.NewRabbitMQ(c.rmqConfig)
 	if err != nil {
-		return false
+		return fmt.Errorf("%w: %v", rmq.ErrRabbitMQUnavailable, err)
 	}
 	if !conn.IsConnected() {
-		return false
+		return fmt.Errorf("%w: connection is closed", rmq.ErrRabbitMQUnavailable)
 	}
 
 	_, err = conn.NewClient(dependencyHealthClientName)
-	return err == nil
+	if err != nil {
+		return fmt.Errorf("%w: open health check channel: %v", rmq.ErrRabbitMQUnavailable, err)
+	}
+	return nil
 }
 
 func (c *conductor) waitForDependencies() {
 	for {
-		rosAvailable := c.isRosMasterAvailable()
-		rmqAvailable := c.isRabbitMQAvailable()
-		if rosAvailable && rmqAvailable {
+		rosErr := c.checkROSMaster()
+		rmqErr := c.checkRabbitMQ()
+		if rosErr == nil && rmqErr == nil {
 			log.Printf("ROS Master and RabbitMQ are online")
 			return
 		}
 
-		if !rosAvailable {
-			log.Printf("ROS Master not available at %s, retrying in %s...", c.nodeConfig.Address, dependencyRetryInterval)
+		if rosErr != nil {
+			log.Printf("%v, retrying in %s", rosErr, dependencyRetryInterval)
 		}
-		if !rmqAvailable {
-			log.Printf("RabbitMQ not available, retrying in %s...", dependencyRetryInterval)
+		if rmqErr != nil {
+			log.Printf("%v, retrying in %s", rmqErr, dependencyRetryInterval)
 		}
 		time.Sleep(dependencyRetryInterval)
 	}
@@ -208,11 +212,11 @@ func (c *conductor) monitorDependencies() error {
 		case err := <-c.errorChannels["self"]:
 			return err
 		case <-ticker.C:
-			if !c.isRosMasterAvailable() {
-				return fmt.Errorf("ROS Master not available at %s", c.nodeConfig.Address)
+			if err := c.checkROSMaster(); err != nil {
+				return err
 			}
-			if !c.isRabbitMQAvailable() {
-				return fmt.Errorf("%w: RabbitMQ health check failed", rmq.ErrRabbitMQUnavailable)
+			if err := c.checkRabbitMQ(); err != nil {
+				return err
 			}
 		}
 	}
@@ -229,11 +233,11 @@ func (c *conductor) drainDependencyErrors() {
 }
 
 func (c *conductor) rebuildConfiguredPipelines() error {
-	if !c.isRosMasterAvailable() {
-		return fmt.Errorf("ROS Master not available at %s", c.nodeConfig.Address)
+	if err := c.checkROSMaster(); err != nil {
+		return err
 	}
-	if !c.isRabbitMQAvailable() {
-		return fmt.Errorf("%w: RabbitMQ not available", rmq.ErrRabbitMQUnavailable)
+	if err := c.checkRabbitMQ(); err != nil {
+		return err
 	}
 
 	if err := c.LoadTopicInfo(); err != nil {
@@ -289,11 +293,13 @@ func (c *conductor) loadTopicInfo(topics [][]string) error {
 		c.internalState.ValidTopics = map[string]struct{}{}
 	}
 
+	published := make(map[string]struct{})
 	for _, message := range topics {
 		// Only process topics that were explicitly requested by the user
 		if _, ok := c.internalState.UserRequestedTopics[message[0]]; !ok {
 			continue
 		}
+		published[message[0]] = struct{}{}
 
 		tmp := strings.Split(message[1], "/")
 		info := MessageInfo{
@@ -309,13 +315,19 @@ func (c *conductor) loadTopicInfo(topics [][]string) error {
 		}
 	}
 
+	for topic := range c.internalState.UserRequestedTopics {
+		if _, ok := published[topic]; !ok {
+			log.Printf("Outbound topic %q skipped because ROS master reports no publisher", topic)
+		}
+	}
+
 	for k, v := range c.internalState.Topics {
-		if _, ok := c.internalState.UserRequestedTopics["/"+strings.ReplaceAll(k, ".", "/")]; ok {
-			if t, ok := c.genState.RosMsgPkgs[v.Package]; ok {
-				if _, ok := t[v.Name]; ok {
-					c.internalState.ValidTopics[k] = struct{}{}
-					continue
-				}
+		topic := "/" + strings.ReplaceAll(k, ".", "/")
+		if _, ok := c.internalState.UserRequestedTopics[topic]; ok {
+			if _, ok := c.genState.RosMsgPkgs[v.Package][v.Name]; ok {
+				c.internalState.ValidTopics[k] = struct{}{}
+			} else {
+				log.Printf("Outbound topic %q skipped because message type %s/%s has no generated protobuf binding", topic, v.Package, v.Name)
 			}
 		}
 	}
@@ -336,9 +348,11 @@ func (c *conductor) ConfigureBuilders() error {
 			if _, ok := c.internalState.Builders[k]; !ok {
 				c.internalState.Builders[k], err = c.builderutil.GetBuilderFromName(info.Name)
 				if err != nil {
-					return fmt.Errorf("Error retrieving builder for %s:%v", info.Name, err)
+					return fmt.Errorf("outbound topic %q has no usable builder for %s/%s: %w",
+						"/"+strings.ReplaceAll(k, ".", "/"), info.Package, info.Name, err)
 				}
-				log.Printf("Added builder for %s %s: %v", k, "/"+strings.ReplaceAll(k, ".", "/"), c.internalState.Builders[k])
+				log.Printf("Outbound topic %q configured message_type=%s/%s",
+					"/"+strings.ReplaceAll(k, ".", "/"), info.Package, info.Name)
 
 				c.internalState.Configs[k] = &config.RRPipelineConfig{
 					RMQConnConfig: c.rmqConfig,
@@ -391,7 +405,6 @@ func (c *conductor) BuildPipelines() error {
 			continue
 		}
 		c.internalState.Pipelines[name] = p
-		log.Printf("Pipeline created for %s\n", name)
 		c.errorChannels[name] = c.internalState.Pipelines[name].GetErrorStream()
 	}
 	return buildErr

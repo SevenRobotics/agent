@@ -1,8 +1,11 @@
 package inbound
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -10,7 +13,98 @@ import (
 	"time"
 
 	"go_agent/config"
+
+	amqp "github.com/rabbitmq/amqp091-go"
 )
+
+type recordingPublisher struct {
+	body []byte
+	err  error
+}
+
+func (p *recordingPublisher) publish(body []byte) error {
+	p.body = bytes.Clone(body)
+	return p.err
+}
+
+func (p *recordingPublisher) close() {}
+
+func TestReceiverDeliveryLogs(t *testing.T) {
+	task := `{"masterTaskName":"30apr-st-fwd-2","tasks":[{"taskName":"Move"}]}`
+	wrappedTask, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		messageType string
+		body        string
+		wantLog     string
+	}{
+		{"task object", stringMessageType, task, `task_name="30apr-st-fwd-2"`},
+		{"wrapped task object", stringMessageType, string(wrappedTask), `task_name="30apr-st-fwd-2"`},
+		{"missing name", stringMessageType, `{"tasks":[{"taskName":"Move"}]}`, `task_name="unavailable"`},
+		{"invalid JSON", stringMessageType, `not JSON`, `task_name="unavailable"`},
+		{"joystick stays quiet", twistMessageType, "joystick payload", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			writer := log.Writer()
+			log.SetOutput(&output)
+			t.Cleanup(func() { log.SetOutput(writer) })
+
+			r := &Receiver{config: config.RMQInboundReceiverConfig{
+				Name:        "test",
+				Queue:       "test-queue",
+				RosTopic:    "/test",
+				MessageType: tt.messageType,
+				AutoAck:     true,
+			}}
+			publisher := &recordingPublisher{}
+			r.handleDelivery(amqp.Delivery{Body: []byte(tt.body), DeliveryTag: 42}, publisher)
+
+			if string(publisher.body) != tt.body {
+				t.Fatal("receiver changed the published body")
+			}
+			lines := output.String()
+			if tt.wantLog == "" {
+				if lines != "" {
+					t.Fatalf("unexpected success log: %q", lines)
+				}
+				return
+			}
+			if !strings.Contains(lines, tt.wantLog) || !strings.Contains(lines, "delivery_tag=42") {
+				t.Fatalf("missing task name or delivery tag in %q", lines)
+			}
+			if strings.Contains(lines, "Move") || strings.Contains(lines, "not JSON") {
+				t.Fatalf("log included message body data: %q", lines)
+			}
+		})
+	}
+}
+
+func TestReceiverRateLimitsJoystickErrorsByOperation(t *testing.T) {
+	var output bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(writer) })
+
+	r := &Receiver{config: config.RMQInboundReceiverConfig{MessageType: twistMessageType}}
+	delivery := amqp.Delivery{DeliveryTag: 42}
+	failingPublisher := &recordingPublisher{err: errors.New("invalid protobuf")}
+	r.handleDelivery(delivery, failingPublisher)
+	r.handleDelivery(delivery, failingPublisher)
+	r.handleDelivery(delivery, &recordingPublisher{})
+	r.handleDelivery(delivery, &recordingPublisher{})
+
+	for _, operation := range []string{"publish", "reject malformed delivery", "ack"} {
+		if got := strings.Count(output.String(), "failed to "+operation+" "); got != 1 {
+			t.Errorf("logged %d %s errors, want 1", got, operation)
+		}
+	}
+}
 
 func newTestReceiver(check func(context.Context) (bool, error)) *Receiver {
 	return &Receiver{

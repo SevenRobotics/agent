@@ -12,7 +12,6 @@ type BuilderUtil[S any, P any] struct {
 }
 
 func (b *BuilderUtil[S, P]) BuildPipeline(conf config.RRPipelineConfig) (iface.Pipeline, error) {
-	fmt.Printf("Builder called for \n")
 	p, err := NewPipeline(conf, b.MsgConverter, b.Serializer)
 
 	if err != nil {

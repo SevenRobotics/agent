@@ -6,6 +6,7 @@ import (
 	"go_agent/publishers"
 	"go_agent/publishers/rmq"
 	"go_agent/subscribers"
+	"log"
 	"sync"
 )
 
@@ -105,8 +106,6 @@ func (p *pipeline[S, P]) Start(wg *sync.WaitGroup) {
 	p.setActive(true)
 	defer wg.Done()
 
-	fmt.Printf("Starting pipeline %s\n", p.name)
-
 	wg.Add(1)
 	go p.bridge.Run(wg)
 
@@ -114,15 +113,18 @@ func (p *pipeline[S, P]) Start(wg *sync.WaitGroup) {
 	if err != nil {
 		p.setActive(false)
 		p.stop()
+		err = fmt.Errorf("failed to initialise subscriber for %s: %w", p.name, err)
 		select {
-		case p.errorChannel <- fmt.Errorf("failed to initialise subscriber for %s: %v", p.name, err):
+		case p.errorChannel <- err:
 		default:
+			log.Print(err)
 		}
 		return
 	}
 
 	wg.Add(1)
 	go p.publisher.Run(p.out, p.done, p.errorChannel, wg)
+	log.Printf("Outbound pipeline ready pipeline=%q", p.name)
 }
 
 func (p *pipeline[S, P]) GetErrorStream() chan error {
