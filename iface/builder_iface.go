@@ -1,7 +1,10 @@
 package iface
 
-import "go_agent/config"
+import (
+	"context"
+	"go_agent/config"
+)
 
 type Builder interface {
-	BuildPipeline(config.RRPipelineConfig) (Pipeline, error)
+	RunPipeline(context.Context, config.RRPipelineConfig) error
 }

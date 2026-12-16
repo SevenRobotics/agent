@@ -22,8 +22,8 @@ type recordingPublisher struct {
 	err  error
 }
 
-func (p *recordingPublisher) publish(body []byte) error {
-	p.body = bytes.Clone(body)
+func (p *recordingPublisher) publish(_ context.Context, delivery amqp.Delivery) error {
+	p.body = bytes.Clone(delivery.Body)
 	return p.err
 }
 
@@ -63,7 +63,7 @@ func TestReceiverDeliveryLogs(t *testing.T) {
 				AutoAck:     true,
 			}}
 			publisher := &recordingPublisher{}
-			r.handleDelivery(amqp.Delivery{Body: []byte(tt.body), DeliveryTag: 42}, publisher)
+			r.handleDelivery(context.Background(), amqp.Delivery{Body: []byte(tt.body), DeliveryTag: 42}, publisher)
 
 			if string(publisher.body) != tt.body {
 				t.Fatal("receiver changed the published body")
@@ -94,10 +94,10 @@ func TestReceiverRateLimitsJoystickErrorsByOperation(t *testing.T) {
 	r := &Receiver{config: config.RMQInboundReceiverConfig{MessageType: twistMessageType}}
 	delivery := amqp.Delivery{DeliveryTag: 42}
 	failingPublisher := &recordingPublisher{err: errors.New("invalid protobuf")}
-	r.handleDelivery(delivery, failingPublisher)
-	r.handleDelivery(delivery, failingPublisher)
-	r.handleDelivery(delivery, &recordingPublisher{})
-	r.handleDelivery(delivery, &recordingPublisher{})
+	r.handleDelivery(context.Background(), delivery, failingPublisher)
+	r.handleDelivery(context.Background(), delivery, failingPublisher)
+	r.handleDelivery(context.Background(), delivery, &recordingPublisher{})
+	r.handleDelivery(context.Background(), delivery, &recordingPublisher{})
 
 	for _, operation := range []string{"publish", "reject malformed delivery", "ack"} {
 		if got := strings.Count(output.String(), "failed to "+operation+" "); got != 1 {
@@ -324,4 +324,15 @@ func TestNewReceiverValidation(t *testing.T) {
 			t.Fatal("expected error for unsupported message type, got nil")
 		}
 	})
+}
+func TestJoystickFreshness(t *testing.T) {
+	now := time.UnixMilli(100000)
+	for _, tc := range []struct {
+		stamp interface{}
+		fresh bool
+	}{{int64(100000), true}, {int64(99750), true}, {int64(99749), false}, {int64(100001), false}, {nil, false}, {"100000", false}} {
+		if got := freshJoystick(amqp.Table{"sent_at_ms": tc.stamp}, now); got != tc.fresh {
+			t.Errorf("stamp %v: got %t", tc.stamp, got)
+		}
+	}
 }

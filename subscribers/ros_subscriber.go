@@ -4,30 +4,23 @@ import (
 	"fmt"
 	"github.com/bluenviron/goroslib/v2"
 	"go_agent/config"
+	"time"
 )
 
 type rosSubscriber[T any] struct {
-	sub         *goroslib.Subscriber
-	conf        config.RosSubscriberConfig
-	outChannel  chan<- T
-	node        *goroslib.Node
-	initiliased bool
+	sub        *goroslib.Subscriber
+	conf       config.RosSubscriberConfig
+	outChannel chan<- T
+	node       *goroslib.Node
 }
 
 func (s *rosSubscriber[T]) callback(msg *T) {
 
-	if !s.initiliased {
-		return
-	}
-
 	if msg != nil {
-		// Protect against sending on a closed channel
-		defer func() {
-			if r := recover(); r != nil {
-				s.initiliased = false
-			}
-		}()
-		s.outChannel <- *msg
+		select {
+		case s.outChannel <- *msg:
+		default:
+		}
 	}
 }
 
@@ -49,7 +42,7 @@ func (s *rosSubscriber[T]) Initialise(out chan<- T) error {
 
 		n, err := goroslib.NewNode(goroslib.NodeConf{
 			Name:          s.conf.Node.Name,
-			MasterAddress: s.conf.Node.Address,
+			MasterAddress: s.conf.Node.Address, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second,
 		})
 
 		if err != nil {
@@ -74,13 +67,11 @@ func (s *rosSubscriber[T]) Initialise(out chan<- T) error {
 	}
 
 	s.sub = sub
-	s.initiliased = true
 
 	return nil
 }
 
 func (s *rosSubscriber[T]) Close() {
-	s.initiliased = false
 	if s.sub != nil {
 		s.sub.Close()
 		s.sub = nil

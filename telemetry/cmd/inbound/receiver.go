@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go_agent/config"
 	"go_agent/publishers/rmq"
@@ -15,7 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/bluenviron/goroslib/v2"
@@ -27,14 +28,15 @@ import (
 const (
 	twistMessageType     = "geometry_msgs/Twist"
 	stringMessageType    = "std_msgs/String"
-	consumerRetryDelay   = 5 * time.Second
 	rosStatePollInterval = 1 * time.Second
 	receiverClientPrefix = "inbound-"
 	deliveryLogInterval  = 5 * time.Second
 )
 
+var errExpiredJoystick = errors.New("expired joystick command")
+
 type rosPublisher interface {
-	publish(body []byte) error
+	publish(ctx context.Context, delivery amqp.Delivery) error
 	close()
 }
 
@@ -93,52 +95,7 @@ func NewReceiver(rmqConfig config.RMQConfig, rosConfig config.RosNodeConfig, rec
 	}, nil
 }
 
-func StartEnabled(ctx context.Context, rmqConfig config.RMQConfig, rosConfig config.RosNodeConfig, inboundConfig config.RMQInboundConfig, wg *sync.WaitGroup) error {
-	started := 0
-	for _, receiverConfig := range inboundConfig.Receivers {
-		if !receiverConfig.Enabled {
-			continue
-		}
-
-		receiver, err := NewReceiver(rmqConfig, rosConfig, receiverConfig)
-		if err != nil {
-			return err
-		}
-
-		log.Printf("Inbound receiver %s enabled queue=%q ros_topic=%q",
-			receiver.config.Name, receiver.config.Queue, receiver.config.RosTopic)
-		wg.Add(1)
-		go receiver.Run(ctx, wg)
-		started++
-	}
-
-	if started == 0 {
-		log.Printf("No enabled inbound RabbitMQ receivers configured")
-	}
-
-	return nil
-}
-
-func (r *Receiver) Run(ctx context.Context, wg *sync.WaitGroup) {
-	defer wg.Done()
-
-	for {
-		if err := r.consume(ctx); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("Inbound receiver %s stopped: %v. Retrying in %s", r.config.Name, err, consumerRetryDelay)
-		}
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(consumerRetryDelay):
-		}
-	}
-}
-
-func (r *Receiver) consume(ctx context.Context) error {
+func (r *Receiver) Run(ctx context.Context) error {
 	if err := r.waitForROSSubscriber(ctx); err != nil {
 		return err
 	}
@@ -149,16 +106,11 @@ func (r *Receiver) consume(ctx context.Context) error {
 	}
 	defer rosPub.close()
 
-	conn, err := rmq.NewRabbitMQ(r.rmqConfig)
+	client, err := rmq.Open(ctx, r.rmqConfig)
 	if err != nil {
-		return fmt.Errorf("connect RabbitMQ: %w", err)
+		return fmt.Errorf("open RabbitMQ consumer: %w", err)
 	}
-
-	client, err := conn.NewClient(receiverClientPrefix + r.config.Name)
-	if err != nil {
-		return fmt.Errorf("create RabbitMQ client: %w", err)
-	}
-
+	defer client.Close()
 	consumeCtx, cancelConsume := context.WithCancel(ctx)
 	defer cancelConsume()
 
@@ -171,6 +123,11 @@ func (r *Receiver) consume(ctx context.Context) error {
 		r.config.Name, r.config.Queue, r.config.Consumer, r.config.MessageType, r.config.RosTopic, r.config.AutoAck)
 
 	rosMonitor := r.monitorROSSubscriber(consumeCtx)
+	defer func() {
+		cancelConsume()
+		for range rosMonitor {
+		}
+	}()
 
 	for {
 		select {
@@ -180,21 +137,39 @@ func (r *Receiver) consume(ctx context.Context) error {
 			if ok && err != nil {
 				return err
 			}
-			rosMonitor = nil
+			return fmt.Errorf("ROS monitor stopped")
 		case delivery, ok := <-deliveries:
 			if !ok {
 				return fmt.Errorf("delivery stream closed for queue %s", r.config.Queue)
 			}
-			r.handleDelivery(delivery, rosPub)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if r.config.MessageType == twistMessageType && !freshJoystick(delivery.Headers, time.Now()) {
+				if !r.config.AutoAck {
+					if err := delivery.Reject(false); err != nil {
+						return fmt.Errorf("discard stale joystick delivery: %w", err)
+					}
+				}
+				continue
+			}
+			if err := r.handleDelivery(ctx, delivery, rosPub); err != nil {
+				return err
+			}
 		}
 	}
 }
 
-func (r *Receiver) handleDelivery(delivery amqp.Delivery, rosPub rosPublisher) {
-	if err := rosPub.publish(delivery.Body); err != nil {
+func (r *Receiver) handleDelivery(ctx context.Context, delivery amqp.Delivery, rosPub rosPublisher) error {
+	if err := rosPub.publish(ctx, delivery); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errExpiredJoystick) {
+			return r.rejectMalformed(delivery)
+		}
 		r.logDeliveryError("publish", delivery, err, &r.lastPublishErrorLog)
-		r.rejectMalformed(delivery)
-		return
+		return r.rejectMalformed(delivery)
 	}
 
 	if r.config.MessageType == stringMessageType {
@@ -205,8 +180,19 @@ func (r *Receiver) handleDelivery(delivery amqp.Delivery, rosPub rosPublisher) {
 	if !r.config.AutoAck {
 		if err := delivery.Ack(false); err != nil {
 			r.logDeliveryError("ack", delivery, err, &r.lastAckErrorLog)
+			return err
 		}
 	}
+	return nil
+}
+
+func freshJoystick(headers amqp.Table, now time.Time) bool {
+	stamp, ok := headers["sent_at_ms"].(int64)
+	if !ok || stamp <= 0 {
+		return false
+	}
+	age := now.Sub(time.UnixMilli(stamp))
+	return age >= 0 && age <= 250*time.Millisecond
 }
 
 func masterTaskName(body []byte) string {
@@ -322,7 +308,7 @@ func (r *Receiver) isROSSubscriberReady(ctx context.Context) (bool, error) {
 		return r.rosSubscriberReady(ctx)
 	}
 
-	client := apimaster.NewClient(r.rosConfig.Address, r.config.RosNodeName, &http.Client{})
+	client := apimaster.NewClient(r.rosConfig.Address, r.config.RosNodeName, &http.Client{Timeout: 5 * time.Second})
 	if r.config.WaitForRosSubscriber == "" {
 		_, err := client.GetSystemState()
 		return err == nil, err
@@ -413,7 +399,7 @@ func (r *Receiver) newROSPublisher() (rosPublisher, error) {
 	nodeName := uniqueROSNodeName(r.config.RosNodeName)
 	node, err := goroslib.NewNode(goroslib.NodeConf{
 		Name:          nodeName,
-		MasterAddress: r.rosConfig.Address,
+		MasterAddress: r.rosConfig.Address, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second,
 	})
 	if err != nil {
 		return nil, err
@@ -503,12 +489,18 @@ func sanitizeROSNameToken(value string) string {
 	return token
 }
 
-func (p *twistPublisher) publish(body []byte) error {
+func (p *twistPublisher) publish(ctx context.Context, delivery amqp.Delivery) error {
 	msg := &geometrymsgs.Twist{}
-	if err := proto.Unmarshal(body, msg); err != nil {
+	if err := proto.Unmarshal(delivery.Body, msg); err != nil {
 		return err
 	}
 	rosMsg := protoTwistToROS(msg)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !freshJoystick(delivery.Headers, time.Now()) {
+		return errExpiredJoystick
+	}
 	p.pub.Write(rosMsg)
 	return nil
 }
@@ -522,9 +514,12 @@ func (p *twistPublisher) close() {
 	}
 }
 
-func (p *stringPublisher) publish(body []byte) error {
+func (p *stringPublisher) publish(ctx context.Context, delivery amqp.Delivery) error {
 	rosMsg := &rosstdmsgs.String{
-		Data: string(body),
+		Data: string(delivery.Body),
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	p.pub.Write(rosMsg)
 	return nil
@@ -557,12 +552,14 @@ func protoTwistToROS(msg *geometrymsgs.Twist) *rosgeometrymsgs.Twist {
 	}
 }
 
-func (r *Receiver) rejectMalformed(delivery amqp.Delivery) {
+func (r *Receiver) rejectMalformed(delivery amqp.Delivery) error {
 	if r.config.AutoAck {
-		return
+		return nil
 	}
 
 	if err := delivery.Nack(false, false); err != nil {
 		r.logDeliveryError("reject malformed delivery", delivery, err, &r.lastRejectErrorLog)
+		return err
 	}
+	return nil
 }

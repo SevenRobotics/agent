@@ -1,0 +1,17 @@
+[Unit]
+Description=AMR telemetry agent for %i
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/home/%i/agent
+ExecStart=/usr/local/bin/amr-telemetry-agent -config-dir /etc/amr-telemetry -proto-dir /home/%i/agent/telemetry/genproto/ros
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+SyslogIdentifier=amr-telemetry-agent
+
+[Install]
+WantedBy=multi-user.target

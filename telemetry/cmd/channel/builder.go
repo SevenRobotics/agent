@@ -1,9 +1,8 @@
 package channel
 
 import (
-	"fmt"
+	"context"
 	"go_agent/config"
-	"go_agent/iface"
 )
 
 type BuilderUtil[S any, P any] struct {
@@ -11,12 +10,6 @@ type BuilderUtil[S any, P any] struct {
 	Serializer   func(msg P) ([]byte, error)
 }
 
-func (b *BuilderUtil[S, P]) BuildPipeline(conf config.RRPipelineConfig) (iface.Pipeline, error) {
-	p, err := NewPipeline(conf, b.MsgConverter, b.Serializer)
-
-	if err != nil {
-		return nil, fmt.Errorf("Failure in creating pipeline %s: %v", conf.Name, err)
-	}
-
-	return p, nil
+func (b *BuilderUtil[S, P]) RunPipeline(ctx context.Context, conf config.RRPipelineConfig) error {
+	return runPipeline(ctx, conf, b.MsgConverter, b.Serializer)
 }
