@@ -19,6 +19,8 @@ journalctl -fu "telemetry-agent@$USER.service"
 
 For subsequent releases, preserve the installed YAML and copy the current binary to a backup before replacing it. To roll back, stop the unit, restore the matching binary, checkout and config, and start the same unit.
 
+After an upgrade, check the running unit's `ExecStart` with `systemctl show -p ExecStart "telemetry-agent@$USER.service"`. A checkout update alone leaves the installed executable in place. Build from the repository root, install the new executable at the service's configured path, and restart that unit. Check recent entries with `journalctl -u "telemetry-agent@$USER.service" --since "15 minutes ago" --no-pager`. The startup line reports the built revision for comparison with `git rev-parse HEAD`. During a broker outage, expect `Waiting for dependencies` followed by `ROS master and RabbitMQ ready` when both are reachable.
+
 ## Manual acceptance
 
 - Boot once with ROS unavailable and once with RabbitMQ unavailable. After recovery, check ROS registrations and broker consumers for one worker per configured topic or receiver.

@@ -67,9 +67,11 @@ type worker struct {
 	started time.Time
 	retry   time.Time
 	delay   time.Duration
+	stopBy  time.Time
 }
 
 const stablePeriod = 30 * time.Second
+const shutdownTimeout = 15 * time.Second
 
 var errShutdownTimeout = errors.New("worker shutdown exceeded 15 seconds")
 
@@ -78,7 +80,7 @@ func backoff(previous time.Duration) (time.Duration, time.Duration) {
 	return limit, max(time.Second, limit/2+time.Duration(rand.Int63n(int64(limit/2)+1)))
 }
 func stopWorkers(workers map[string]*worker) error {
-	deadline := time.NewTimer(15 * time.Second)
+	deadline := time.NewTimer(shutdownTimeout)
 	defer deadline.Stop()
 	for _, w := range workers {
 		if w.cancel != nil {
@@ -101,9 +103,20 @@ func stopWorkers(workers map[string]*worker) error {
 func reconcile(ctx context.Context, workers map[string]*worker, wanted map[string]workerSpec, wake chan<- struct{}) error {
 	for key, w := range workers {
 		spec, ok := wanted[key]
-		if !ok || spec.kind != w.kind {
-			if err := stopWorkers(map[string]*worker{key: w}); err != nil {
-				return err
+		if !ok || spec.kind != w.kind || !w.stopBy.IsZero() {
+			if w.done != nil {
+				if w.stopBy.IsZero() {
+					w.stopBy = time.Now().Add(shutdownTimeout)
+					w.cancel()
+				}
+				select {
+				case <-w.done:
+				default:
+					if !time.Now().Before(w.stopBy) {
+						return fmt.Errorf("%w: %s", errShutdownTimeout, key)
+					}
+					continue
+				}
 			}
 			delete(workers, key)
 			log.Printf("Stopped worker %q", key)

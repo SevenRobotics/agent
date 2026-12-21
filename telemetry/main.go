@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 
 	"strings"
 
@@ -62,6 +63,18 @@ func lockInstance() (*os.File, error) {
 		return nil, err
 	}
 	return lock, nil
+}
+
+func buildRevision() string {
+	info, ok := debug.ReadBuildInfo()
+	if ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" {
+				return setting.Value
+			}
+		}
+	}
+	return "unknown"
 }
 
 func main() {
@@ -155,7 +168,7 @@ func main() {
 		log.Fatalf("Error decoding Node Config from %s: %v", config_path, err)
 	}
 
-	log.Printf("Starting telemetry agent agent_id=%q ros_master=%q", node_config.AgentID, node_config.Address)
+	log.Printf("Starting telemetry agent revision=%s agent_id=%q ros_master=%q", buildRevision(), node_config.AgentID, node_config.Address)
 
 	config_path = filepath.Join(*configDir, "telemetry_topics.yml")
 	topicsFile, err := os.Open(config_path)

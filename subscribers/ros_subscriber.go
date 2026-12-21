@@ -2,10 +2,22 @@ package subscribers
 
 import (
 	"fmt"
-	"github.com/bluenviron/goroslib/v2"
 	"go_agent/config"
+	"log"
+	"strings"
 	"time"
+
+	"github.com/bluenviron/goroslib/v2"
 )
+
+func logROSSubscriber(level goroslib.LogLevel, message string) {
+	// goroslib retries this publisher connection internally.
+	if level == goroslib.LogLevelError && strings.HasPrefix(message, "subscriber '") &&
+		strings.HasSuffix(message, "' got an error: EOF") {
+		return
+	}
+	log.Printf("ROS subscriber [%v] %s", level, message)
+}
 
 type rosSubscriber[T any] struct {
 	sub        *goroslib.Subscriber
@@ -41,8 +53,12 @@ func (s *rosSubscriber[T]) Initialise(out chan<- T) error {
 		}
 
 		n, err := goroslib.NewNode(goroslib.NodeConf{
-			Name:          s.conf.Node.Name,
-			MasterAddress: s.conf.Node.Address, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second,
+			Name:            s.conf.Node.Name,
+			MasterAddress:   s.conf.Node.Address,
+			ReadTimeout:     5 * time.Second,
+			WriteTimeout:    5 * time.Second,
+			LogDestinations: goroslib.LogDestinationCallback,
+			OnLog:           logROSSubscriber,
 		})
 
 		if err != nil {
