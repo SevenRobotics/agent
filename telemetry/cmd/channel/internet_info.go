@@ -24,12 +24,14 @@ const (
 	defaultInternetPingTarget = "1.1.1.1"
 	internetPingInterval      = 5 * time.Second
 	internetPingTimeout       = 2 * time.Second
+	unavailableSignalDBM      = -127
+	unavailablePingMS         = -1
 )
 
 type internetInfo struct {
-	SignalDBM         *int     `json:"signal_dbm"`
-	PingMS            *float64 `json:"ping_ms"`
-	PacketLossPercent int      `json:"packet_loss_percent"`
+	SignalDBM         int     `json:"signal_dbm"`
+	PingMS            float64 `json:"ping_ms"`
+	PacketLossPercent int     `json:"packet_loss_percent"`
 }
 
 var pingTime = regexp.MustCompile(`\btime[=<]([0-9]+(?:\.[0-9]+)?)\s+ms\b`)
@@ -128,21 +130,19 @@ func runInternetInfo(ctx context.Context, broker config.RMQConfig, route config.
 func probeInternet(ctx context.Context, ping, target string) (internetInfo, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, internetPingTimeout)
 	defer cancel()
-	sample := internetInfo{PacketLossPercent: 100}
-	if wireless, err := os.ReadFile("/proc/net/wireless"); err == nil {
-		sample.SignalDBM = wirelessSignalDBM(string(wireless))
-	}
+	sample := internetInfo{SignalDBM: unavailableSignalDBM, PingMS: unavailablePingMS, PacketLossPercent: 100}
 	cmd := exec.CommandContext(probeCtx, ping, "-n", "-c", "1", target)
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	output, err := cmd.Output()
 	if ctx.Err() != nil {
 		return sample, ctx.Err()
 	}
+	sample.SignalDBM = readWirelessSignalDBM(ctx)
 	if err == nil {
 		sample.PacketLossPercent = 0
 		if match := pingTime.FindSubmatch(output); match != nil {
 			if latency, err := strconv.ParseFloat(string(match[1]), 64); err == nil {
-				sample.PingMS = &latency
+				sample.PingMS = latency
 			}
 		}
 		return sample, nil
@@ -155,8 +155,43 @@ func probeInternet(ctx context.Context, ping, target string) (internetInfo, erro
 	return sample, fmt.Errorf("ping %s: %w", target, err)
 }
 
-func wirelessSignalDBM(wireless string) *int {
-	var strongest *int
+func readWirelessSignalDBM(ctx context.Context) int {
+	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	signal := unavailableSignalDBM
+	if devices, err := exec.CommandContext(probeCtx, "iw", "dev").Output(); err == nil {
+		for _, line := range strings.Split(string(devices), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) != 2 || fields[0] != "Interface" {
+				continue
+			}
+			if link, err := exec.CommandContext(probeCtx, "iw", "dev", fields[1], "link").Output(); err == nil {
+				signal = max(signal, wirelessLinkSignalDBM(string(link)))
+			}
+		}
+	}
+	if signal == unavailableSignalDBM {
+		if wireless, err := os.ReadFile("/proc/net/wireless"); err == nil {
+			signal = wirelessSignalDBM(string(wireless))
+		}
+	}
+	return signal
+}
+
+func wirelessLinkSignalDBM(link string) int {
+	for _, line := range strings.Split(link, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "signal:" && fields[2] == "dBm" {
+			if signal, err := strconv.Atoi(fields[1]); err == nil && signal < 0 {
+				return signal
+			}
+		}
+	}
+	return unavailableSignalDBM
+}
+
+func wirelessSignalDBM(wireless string) int {
+	strongest := unavailableSignalDBM
 	for _, line := range strings.Split(wireless, "\n") {
 		_, stats, ok := strings.Cut(line, ":")
 		fields := strings.Fields(stats)
@@ -164,8 +199,8 @@ func wirelessSignalDBM(wireless string) *int {
 			continue
 		}
 		level, err := strconv.Atoi(strings.TrimSuffix(fields[2], "."))
-		if err == nil && level < 0 && (strongest == nil || level > *strongest) {
-			strongest = &level
+		if err == nil && level < 0 {
+			strongest = max(strongest, level)
 		}
 	}
 	return strongest
@@ -176,7 +211,7 @@ func serializeInternetInfo(sample internetInfo) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// These fields contain only numbers or null, so spacing the JSON separators
+	// These fields contain only numbers, so spacing the JSON separators
 	// cannot change any field value.
 	formatted := strings.NewReplacer(":", ": ", ",", ", ").Replace(string(data))
 	return proto.Marshal(&stdmsgs.String{Data: formatted})
