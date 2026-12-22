@@ -23,7 +23,7 @@ After an upgrade, check the running unit's `ExecStart` with `systemctl show -p E
 
 ## Manual acceptance
 
-When `/internet_info` is listed in `telemetry_topics.yml`, the agent uses the AMR's `ping` executable to probe `internet_ping_target` every five seconds. The default IP is `1.1.1.1`. The existing RabbitMQ route carries a `std_msgs/String` protobuf with JSON fields `target`, `reachable`, and `checked_at` (UTC). Check the queue with no ROS publisher on `/internet_info`, then use a nonresponding target while RabbitMQ stays reachable and verify that `reachable` becomes false. The telemetry supervisor still requires ROS Master and RabbitMQ.
+When `/internet_info` is listed in `telemetry_topics.yml`, the agent uses the AMR's `ping` executable to probe `internet_ping_target` every five seconds. The default IP is `1.1.1.1`. The existing RabbitMQ route carries a `std_msgs/String` protobuf with JSON fields `signal_dbm`, `ping_ms`, and `packet_loss_percent`. Check the queue with no ROS publisher on `/internet_info`, then use a nonresponding target while RabbitMQ stays reachable and verify that `packet_loss_percent` becomes `100` and `ping_ms` becomes `null`. Signal is the strongest dBm reading exposed by `/proc/net/wireless`, or `null` if unavailable. The telemetry supervisor still requires ROS Master and RabbitMQ.
 
 - Boot once with ROS unavailable and once with RabbitMQ unavailable. After recovery, check ROS registrations and broker consumers for one worker per configured topic or receiver.
 - Restart each dependency during operation. Also interrupt the network without a clean TCP close. Check that all workers stop, backoff continues during the outage, and fresh workers start after reconnection. Repeat several times.
