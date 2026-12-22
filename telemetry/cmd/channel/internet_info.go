@@ -34,11 +34,69 @@ type internetInfo struct {
 
 var pingTime = regexp.MustCompile(`\btime[=<]([0-9]+(?:\.[0-9]+)?)\s+ms\b`)
 
-func runInternetInfo(ctx context.Context, broker config.RMQConfig, route config.RMQClientConfig, target string) error {
-	ping, err := exec.LookPath("ping")
-	if err != nil {
-		return fmt.Errorf("internet probe requires ping: %w", err)
+func superviseInternetInfo(ctx context.Context, broker config.RMQConfig, route config.RMQClientConfig, target string) {
+	probeCtx, cancel := context.WithCancel(ctx)
+	samples := make(chan internetInfo)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		collectInternetInfo(probeCtx, target, samples)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	var delay time.Duration
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := runInternetInfo(ctx, broker, route, samples)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) >= stablePeriod {
+			delay = 0
+		}
+		var wait time.Duration
+		delay, wait = backoff(delay)
+		log.Printf("Internet telemetry stopped: %v. Retry in %s", err, wait)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
+}
+
+func collectInternetInfo(ctx context.Context, target string, samples chan<- internetInfo) {
+	ticker := time.NewTicker(internetPingInterval)
+	defer ticker.Stop()
+	var lastError string
+	for ctx.Err() == nil {
+		// A zero-capacity handoff drops measurements while the publisher is unavailable.
+		sample, err := probeInternet(ctx, "ping", target)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			lastError = ""
+			select {
+			case samples <- sample:
+			default:
+			}
+		} else if err.Error() != lastError {
+			lastError = err.Error()
+			log.Printf("Internet probe failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func runInternetInfo(ctx context.Context, broker config.RMQConfig, route config.RMQClientConfig, samples <-chan internetInfo) error {
 	session, err := rmq.Open(ctx, broker)
 	if err != nil {
 		return err
@@ -51,24 +109,18 @@ func runInternetInfo(ctx context.Context, broker config.RMQConfig, route config.
 		return err
 	}
 	publisher.SetSerializer(serializeInternetInfo)
-	log.Printf("Outbound pipeline ready topic=%q ping_target=%q", internetInfoTopic, target)
-	ticker := time.NewTicker(internetPingInterval)
-	defer ticker.Stop()
+	log.Printf("Outbound pipeline ready topic=%q", internetInfoTopic)
 
 	for {
-		sample, err := probeInternet(ctx, ping, target)
-		if err != nil {
-			return err
-		}
-		if err := publisher.Send(sample); err != nil {
-			return fmt.Errorf("publish internet status: %w", err)
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-session.Closed:
 			return fmt.Errorf("RabbitMQ channel closed: %v", err)
-		case <-ticker.C:
+		case sample := <-samples:
+			if err := publisher.Send(sample); err != nil {
+				return fmt.Errorf("publish internet status: %w", err)
+			}
 		}
 	}
 }
