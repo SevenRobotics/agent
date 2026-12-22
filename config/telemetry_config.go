@@ -58,5 +58,6 @@ type RMQInboundReceiverConfig struct {
 }
 
 type TelemetryTopicsConfig struct {
-	Topics []string `yaml:"topics"`
+	Topics             []string `yaml:"topics"`
+	InternetPingTarget string   `yaml:"internet_ping_target"`
 }

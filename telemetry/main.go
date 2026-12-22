@@ -189,7 +189,7 @@ func main() {
 		log.Fatalf("No telemetry topics configured in %s", config_path)
 	}
 
-	err = channel.Supervise(ctx, node_config, rmq_config, topicsConfig.Topics, inboundConfig, &genState)
+	err = channel.Supervise(ctx, node_config, rmq_config, topicsConfig, inboundConfig, &genState)
 	if err != nil {
 		log.Fatalf("Conductor Failed: %v", err)
 	}

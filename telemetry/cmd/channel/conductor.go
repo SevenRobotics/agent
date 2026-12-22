@@ -13,6 +13,7 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -169,7 +170,7 @@ func reconcile(ctx context.Context, workers map[string]*worker, wanted map[strin
 	return nil
 }
 
-func Supervise(ctx context.Context, node config.RosNodeConfig, broker config.RMQConfig, topics []string, receivers config.RMQInboundConfig, state *utils.GeneratorState) error {
+func Supervise(ctx context.Context, node config.RosNodeConfig, broker config.RMQConfig, telemetry config.TelemetryTopicsConfig, receivers config.RMQInboundConfig, state *utils.GeneratorState) error {
 	if normalizeAgentID(node.AgentID) == "" {
 		return errors.New("agent_id is required")
 	}
@@ -178,6 +179,23 @@ func Supervise(ctx context.Context, node config.RosNodeConfig, broker config.RMQ
 		return errors.New("pipeline builders unavailable")
 	}
 	inputs := map[string]workerSpec{}
+	var topics []string
+	for _, topic := range telemetry.Topics {
+		if topic != internetInfoTopic {
+			topics = append(topics, topic)
+			continue
+		}
+		target := telemetry.InternetPingTarget
+		if target == "" {
+			target = defaultInternetPingTarget
+		}
+		if _, err := netip.ParseAddr(target); err != nil {
+			return fmt.Errorf("internet_ping_target must be an IP address: %w", err)
+		}
+		inputs["outbound:"+topic] = workerSpec{kind: "internet ping", run: func(ctx context.Context) error {
+			return runInternetInfo(ctx, broker, outboundPublisherConfig(node.AgentID, "internet_info"), target)
+		}}
+	}
 	for _, cfg := range receivers.Receivers {
 		if !cfg.Enabled {
 			continue
@@ -302,10 +320,7 @@ func desiredWorkers(node config.RosNodeConfig, broker config.RMQConfig, topics [
 				name := strings.ReplaceAll(strings.TrimPrefix(topic, "/"), "/", ".")
 				conf := config.RRPipelineConfig{
 					Name: name, RMQConnConfig: broker,
-					RMQPubConfig: config.RMQClientConfig{
-						Exchange: exchangeName(node.AgentID), Topic: queueName(node.AgentID, name),
-						RoutingKey: routingKey(node.AgentID, name), Durable: true,
-					},
+					RMQPubConfig: outboundPublisherConfig(node.AgentID, name),
 					SubConfig: config.RosSubscriberConfig{
 						Topic: topic, Name: name + "_sub",
 						Node: config.RosNodeConfig{Name: strings.ReplaceAll(name, ".", "_") + "_node", Address: node.Address},
@@ -326,4 +341,11 @@ func desiredWorkers(node config.RosNodeConfig, broker config.RMQConfig, topics [
 	}
 
 	return wanted
+}
+
+func outboundPublisherConfig(agentID, topic string) config.RMQClientConfig {
+	return config.RMQClientConfig{
+		Exchange: exchangeName(agentID), Topic: queueName(agentID, topic),
+		RoutingKey: routingKey(agentID, topic), Durable: true,
+	}
 }
