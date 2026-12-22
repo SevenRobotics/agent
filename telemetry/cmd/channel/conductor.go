@@ -13,7 +13,6 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
-	"net/netip"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -170,7 +169,7 @@ func reconcile(ctx context.Context, workers map[string]*worker, wanted map[strin
 	return nil
 }
 
-func Supervise(ctx context.Context, node config.RosNodeConfig, broker config.RMQConfig, telemetry config.TelemetryTopicsConfig, receivers config.RMQInboundConfig, state *utils.GeneratorState) error {
+func Supervise(ctx context.Context, node config.RosNodeConfig, broker config.RMQConfig, topics []string, receivers config.RMQInboundConfig, state *utils.GeneratorState) error {
 	if normalizeAgentID(node.AgentID) == "" {
 		return errors.New("agent_id is required")
 	}
@@ -179,22 +178,6 @@ func Supervise(ctx context.Context, node config.RosNodeConfig, broker config.RMQ
 		return errors.New("pipeline builders unavailable")
 	}
 	inputs := map[string]workerSpec{}
-	var topics []string
-	var internetTarget string
-	for _, topic := range telemetry.Topics {
-		if topic != internetInfoTopic {
-			topics = append(topics, topic)
-			continue
-		}
-		target := telemetry.InternetPingTarget
-		if target == "" {
-			target = defaultInternetPingTarget
-		}
-		if _, err := netip.ParseAddr(target); err != nil {
-			return fmt.Errorf("internet_ping_target must be an IP address: %w", err)
-		}
-		internetTarget = target
-	}
 	for _, cfg := range receivers.Receivers {
 		if !cfg.Enabled {
 			continue
@@ -209,23 +192,6 @@ func Supervise(ctx context.Context, node config.RosNodeConfig, broker config.RMQ
 		}
 		inputs[key] = workerSpec{cfg.MessageType, r.Run}
 		log.Printf("Inbound receiver %s enabled queue=%q ros_topic=%q", cfg.Name, cfg.Queue, cfg.RosTopic)
-	}
-	if internetTarget != "" {
-		internetCtx, cancel := context.WithCancel(ctx)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			route := outboundPublisherConfig(node.AgentID, strings.TrimPrefix(internetInfoTopic, "/"))
-			superviseInternetInfo(internetCtx, broker, route, internetTarget)
-		}()
-		defer func() {
-			cancel()
-			<-done
-		}()
-	}
-	if len(topics) == 0 && len(inputs) == 0 {
-		<-ctx.Done()
-		return nil
 	}
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	defer httpClient.CloseIdleConnections()

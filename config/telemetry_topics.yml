@@ -1,4 +1,3 @@
-internet_ping_target: "1.1.1.1"
 topics:
   - "/odom_with_amcl"
   - "/cmd_vel"
